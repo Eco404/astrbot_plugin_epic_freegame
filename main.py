@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 import ipaddress
 
 import aiohttp
@@ -149,8 +150,7 @@ def _wrap_text(text: str, font, max_width: int, max_lines: int | None = 2) -> li
 
 # ==================== HTML 模板 ====================
 
-# Epic 原模板在浏览器中的逻辑画布宽度。截图只取 body 元素，实际图片高度
-# 由浏览器根据卡片内容计算，不在代码中固定。
+# 浏览器按模板宽度排版，截图前按卡片内容调整视口尺寸。
 T2I_BROWSER_WIDTH = 600
 T2I_INITIAL_VIEWPORT_HEIGHT = 800
 TUN_FAKE_IP_RANGES = (
@@ -657,7 +657,13 @@ class EpicFreeGamePlugin(Star):
         theme_map = {"深色": "dark", "浅色": "light", "下雪": "snow"}
         self.theme: str = theme_map.get(theme_raw) or ("dark" if self.dark_mode else "light")
         self.show_loading_message: bool = config.get("show_loading_message", True)
+        if config.get("render_mode") == "纯文字":
+            config["render_mode"] = "自动"
+            config["message_content"] = "文字消息"
+            config.save_config()
         self.render_mode: str = config.get("render_mode", "自动")
+        self.text_format: str = config.get("text_format", "简洁（带链接）")
+        self.message_content: str = config.get("message_content", "图片消息")
 
         # 从配置中读取推送目标列表
         push_targets_raw = config.get("push_targets", [])
@@ -717,17 +723,8 @@ class EpicFreeGamePlugin(Star):
                 yield event.plain_result("未获取到任何游戏数据 😢")
                 return
 
-            try:
-                image_comp = await self._render_games(games)
-                if image_comp is None:
-                    # 纯文字模式
-                    yield event.plain_result(self._format_games_as_text(games))
-                else:
-                    yield event.chain_result([image_comp])
-            except Exception as render_err:
-                logger.warning(f"Epic 免费游戏图片渲染失败，切换为文本模式: {render_err}")
-                text_result = self._format_games_as_text(games)
-                yield event.plain_result(f"【⚠️ 渲染失败，已切换为文本模式】\n\n{text_result}")
+            components = await self._build_message_components(games)
+            yield event.chain_result(components).use_t2i(False)
 
         except Exception as e:
             logger.error(f"获取 Epic 免费游戏信息失败: {e}")
@@ -950,11 +947,9 @@ class EpicFreeGamePlugin(Star):
             logger.warning("未找到可用的中文字体，本地渲染将不可用。建议安装: apt install fonts-noto-cjk")
         return self._font_path
 
-    async def _render_games(self, games: list[dict]) -> Comp.Image | None:
-        """根据 render_mode 分发到对应渲染器，返回 Image 组件或 None（纯文字模式）"""
-        if self.render_mode == "纯文字":
-            return None  # 调用方会处理纯文字输出
-        elif self.render_mode == "本地渲染":
+    async def _render_games(self, games: list[dict]) -> Comp.Image:
+        """按照渲染方式生成游戏卡片。"""
+        if self.render_mode == "本地渲染":
             if not HAS_PILLOW:
                 raise RuntimeError("Pillow 未安装，无法使用本地渲染模式")
             return await self._render_games_local(games)
@@ -991,8 +986,6 @@ class EpicFreeGamePlugin(Star):
             "theme": self.theme,
         }
 
-        # 与 who_at_me 一致：优先让 Playwright 截取页面元素本身。viewport
-        # 只决定 CSS 排版环境，截图宽高由 body 的实际边界决定。
         try:
             render_result = await asyncio.wait_for(
                 self._render_html_with_browser(HTML_TEMPLATE, render_data),
@@ -1034,7 +1027,7 @@ class EpicFreeGamePlugin(Star):
         template: str,
         data: dict,
     ) -> bytes:
-        """在原 600px 浏览器画布中渲染，并按 body 的自然边界截图。"""
+        """在 600px 宽的画布中排版，按实际内容尺寸截取整页。"""
         from jinja2 import Environment
         from playwright.async_api import async_playwright
 
@@ -1060,7 +1053,6 @@ class EpicFreeGamePlugin(Star):
                 )
                 await self._wait_for_browser_assets(page)
 
-                # 参考 message_stats: 动态同步视口以实现高清无留白截图
                 rect = await page.evaluate("""
                     () => {
                         const el = document.querySelector('.app') || document.body;
@@ -1727,28 +1719,63 @@ class EpicFreeGamePlugin(Star):
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         return Comp.Image(file=f"base64://{b64}")
 
+    # ==================== 消息内容 ====================
+
     def _format_games_as_text(self, games: list[dict]) -> str:
-        """将游戏数据格式化为纯文本，作为渲染失败时的兜底方案"""
-        lines = ["🎮 Epic 免费游戏列表", ""]
-        for game in games:
-            title = game.get("title", "未知游戏")
-            is_free = game.get("is_free_now", False)
-            start = game.get("free_start", "")
-            end = game.get("free_end", "")
-            price = game.get("original_price_desc", "免费")
-            
-            if is_free:
-                status = f"✅ 正在免费 (至 {end})"
+        """按卡片顺序列出游戏，日期使用 AstrBot 配置的时区。"""
+        timezone = self.context.get_config().get("timezone")
+        now = datetime.now(ZoneInfo(timezone) if timezone else None)
+        lines = [f"【Epic 免费游戏】{now:%Y.%m.%d}"]
+        detailed = self.text_format in ("详细（带链接）", "详细（不带链接）")
+        with_links = self.text_format in ("简洁（带链接）", "详细（带链接）")
+
+        for index, game in enumerate(sorted(games, key=self._game_sort_key), 1):
+            title = f"{index}. 《{game['title']}》"
+            is_free = game["is_free_now"]
+            link = game.get("link") if with_links else None
+            if link:
+                link = link.replace(
+                    "https://store.epicgames.com/store/zh-CN/p/",
+                    "https://store.epicgames.com/p/",
+                )
+
+            if detailed:
+                if index > 1:
+                    lines.append("")
+                lines.append(title)
+                if is_free:
+                    lines.append(f"正在免费，截止 {game['free_end']}")
+                else:
+                    lines.append(f"即将免费，{game['free_start']} 至 {game['free_end']}")
+                lines.append(f"原价 {game['original_price_desc']}")
+                if link:
+                    lines.append(link)
             else:
-                status = f"⏳ 即将推出 ({start} ~ {end})"
-            
-            lines.append(f"【{title}】")
-            lines.append(f"状态: {status}")
-            lines.append(f"原价: {price}")
-            lines.append("--------------------")
-        
-        lines.append("Tip: 图片渲染服务稳定后将恢复图片展示。")
+                if not is_free:
+                    title += "（即将免费）"
+                lines.append(f"{title} {link}" if link else title)
         return "\n".join(lines)
+
+    async def _build_message_components(
+        self, games: list[dict], *, scheduled: bool = False
+    ) -> list[Comp.BaseMessageComponent]:
+        """按消息内容组装文字和图片，供查询与定时推送共用。"""
+        components: list[Comp.BaseMessageComponent] = []
+        if self.message_content != "图片消息":
+            components.append(Comp.Plain(self._format_games_as_text(games)))
+        if self.message_content == "文字消息":
+            return components
+
+        try:
+            components.append(await self._render_games(games))
+        except Exception as exc:
+            if scheduled and not components:
+                raise  # 仅推送图片时交给定时任务重试
+            logger.warning(f"Epic 免费游戏图片渲染失败，发送文字消息: {exc}")
+            if not components:
+                text = self._format_games_as_text(games)
+                components.append(Comp.Plain(f"【⚠️ 渲染失败，已切换为文本模式】\n\n{text}"))
+        return components
 
     # ==================== 定时任务 ====================
 
@@ -1839,8 +1866,7 @@ class EpicFreeGamePlugin(Star):
 
             logger.info(f"Epic 免费游戏数据已更新，正在推送到 {len(all_targets)} 个会话...")
 
-            # 渲染消息内容
-            rendered = await self._render_games(games)
+            components = await self._build_message_components(games, scheduled=True)
 
             # 推送到所有目标（采用并发执行和 Semaphore 限流）
             semaphore = asyncio.Semaphore(5)
@@ -1850,11 +1876,7 @@ class EpicFreeGamePlugin(Star):
                 nonlocal success_count
                 async with semaphore:
                     try:
-                        msg_chain = MessageChain()
-                        if rendered is None:
-                            msg_chain.message(self._format_games_as_text(games))
-                        else:
-                            msg_chain.chain = [rendered]
+                        msg_chain = MessageChain(chain=components.copy()).use_t2i(False)
                         await self.context.send_message(umo_target, msg_chain)
                         success_count += 1
                     except Exception as e:

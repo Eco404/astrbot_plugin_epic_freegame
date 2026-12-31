@@ -37,9 +37,23 @@
     "render_mode": {
         "description": "渲染方式",
         "type": "string",
-        "options": ["自动", "API渲染", "本地渲染", "纯文字"],
-        "hint": "自动: 优先 API 渲染，失败自动回退本地渲染；API渲染: 仅使用框架 html_render；本地渲染: 仅使用 Pillow 本地渲染（需系统安装中文字体）；纯文字: 不渲染图片，直接发送文字。",
+        "options": ["自动", "API渲染", "本地渲染"],
+        "hint": "仅在发送图片时生效。API 渲染优先使用浏览器截图，失败后调用 AstrBot 文转图服务。本地渲染使用 Pillow 和系统中文字体。自动模式在 API 渲染失败后尝试本地渲染。",
         "default": "自动"
+    },
+    "text_format": {
+        "description": "文字格式",
+        "type": "string",
+        "options": ["简洁（带链接）", "简洁（不带链接）", "详细（带链接）", "详细（不带链接）"],
+        "hint": "简洁版每款游戏一行，详细版另列免费时间和原价。带链接时附上 Epic 商店地址。",
+        "default": "简洁（带链接）"
+    },
+    "message_content": {
+        "description": "消息内容",
+        "type": "string",
+        "options": ["文字消息", "图片消息", "文字和图片"],
+        "hint": "同时用于 /epic 查询和定时推送。选择「文字和图片」时，文字列表在前，图片卡片在后。",
+        "default": "图片消息"
     },
     "show_loading_message": {
         "description": "发送加载提示",

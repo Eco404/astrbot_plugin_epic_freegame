@@ -209,7 +209,7 @@ class T2ITemplateTests(unittest.TestCase):
         self.assertNotIn("@media", self.template)
         self.assertNotIn("min-height: 100vh", self.template)
 
-    def test_browser_screenshots_the_body_without_fixed_output_dimensions(self):
+    def test_browser_sizes_viewport_to_content_before_full_page_screenshot(self):
         method = _plugin_method(self.tree, "_render_html_with_browser")
 
         new_page = _attribute_calls(method, "new_page")
@@ -225,14 +225,28 @@ class T2ITemplateTests(unittest.TestCase):
         self.assertEqual(viewport_values["height"], "T2I_INITIAL_VIEWPORT_HEIGHT")
         self.assertEqual(ast.literal_eval(new_page_kwargs["device_scale_factor"]), 2)
 
-        query = _attribute_calls(method, "query_selector")
-        self.assertEqual(len(query), 1)
-        self.assertEqual(ast.literal_eval(query[0].args[0]), "body")
+        measurements = _attribute_calls(method, "evaluate")
+        self.assertEqual(len(measurements), 1)
+        script = ast.literal_eval(measurements[0].args[0])
+        self.assertIn("document.querySelector('.app') || document.body", script)
+        self.assertIn("el.offsetWidth", script)
+        self.assertIn("el.offsetHeight", script)
+
+        resizes = _attribute_calls(method, "set_viewport_size")
+        self.assertEqual(len(resizes), 1)
+        self.assertLess(measurements[0].lineno, resizes[0].lineno)
+        size = resizes[0].args[0]
+        self.assertEqual(
+            {key.value: value.slice.value for key, value in zip(size.keys, size.values)},
+            {"width": "width", "height": "height"},
+        )
 
         screenshots = _attribute_calls(method, "screenshot")
         self.assertEqual(len(screenshots), 1)
-        screenshot_kwargs = {kw.arg for kw in screenshots[0].keywords}
-        self.assertFalse({"path", "clip", "full_page", "width", "height"} & screenshot_kwargs)
+        self.assertLess(resizes[0].lineno, screenshots[0].lineno)
+        screenshot_kwargs = {kw.arg: kw.value for kw in screenshots[0].keywords}
+        self.assertTrue(ast.literal_eval(screenshot_kwargs["full_page"]))
+        self.assertFalse({"path", "clip", "width", "height"} & screenshot_kwargs.keys())
 
     def test_browser_render_is_tried_before_framework_t2i(self):
         method = _plugin_method(self.tree, "_render_games_api")
