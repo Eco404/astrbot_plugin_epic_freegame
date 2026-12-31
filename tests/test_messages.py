@@ -141,6 +141,7 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
             "文字消息": [text],
             "图片消息": [b"api"],
             "文字和图片": [text, b"api"],
+            "图片和文字": [b"api", text],
         }
         self.assertCountEqual(contents, SCHEMA["message_content"]["options"])
         for content, expected in contents.items():
@@ -162,22 +163,30 @@ class MessageTests(unittest.IsolatedAsyncioTestCase):
                 plugin._render_games_local.assert_not_awaited()
 
     async def test_renderer_selection_and_failure_in_combined_mode(self):
-        plugin = self._plugin(
-            message_content="文字和图片", text_format="详细（不带链接）"
-        )
-        text = plugin._format_games_as_text(GAMES)
-        plugin._render_games_api.side_effect = RuntimeError("API unavailable")
-        self.assertEqual(await self._query(plugin), [text, b"local"])
-        plugin.render_mode = "本地渲染"
-        self.assertEqual(await self._query(plugin), [text, b"local"])
-        plugin._render_games_api.assert_awaited_once()
-        plugin.render_mode = "API渲染"
-        self.assertEqual(await self._query(plugin), [text])
-        await plugin._cron_push()
-        self.assertEqual(self.context.send_message.await_count, 2)
-        for call in self.context.send_message.await_args_list:
-            self.assertEqual(call.args[1].chain, [text])
-        self.assertEqual(plugin._render_games_local.await_count, 2)
+        text = self._plugin(text_format="详细（不带链接）")._format_games_as_text(GAMES)
+        for content, expected in [
+            ("文字和图片", [text, b"local"]),
+            ("图片和文字", [b"local", text]),
+        ]:
+            with self.subTest(content=content):
+                plugin = self._plugin(
+                    message_content=content,
+                    text_format="详细（不带链接）",
+                    enable_cache=False,
+                )
+                self.context.send_message.reset_mock()
+                plugin._render_games_api.side_effect = RuntimeError("API unavailable")
+                self.assertEqual(await self._query(plugin), expected)
+                plugin.render_mode = "本地渲染"
+                self.assertEqual(await self._query(plugin), expected)
+                plugin._render_games_api.assert_awaited_once()
+                plugin.render_mode = "API渲染"
+                self.assertEqual(await self._query(plugin), [text])
+                await plugin._cron_push()
+                self.assertEqual(self.context.send_message.await_count, 2)
+                for call in self.context.send_message.await_args_list:
+                    self.assertEqual(call.args[1].chain, [text])
+                self.assertEqual(plugin._render_games_local.await_count, 2)
 
     async def test_image_only_failure_keeps_manual_fallback_and_scheduled_retry(self):
         plugin = self._plugin(render_mode="API渲染", text_format="简洁（不带链接）")

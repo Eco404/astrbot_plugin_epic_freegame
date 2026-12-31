@@ -1767,7 +1767,7 @@ class EpicFreeGamePlugin(Star):
             return components
 
         try:
-            components.append(await self._render_games(games))
+            image = await self._render_games(games)
         except Exception as exc:
             if scheduled and not components:
                 raise  # 仅推送图片时交给定时任务重试
@@ -1775,6 +1775,11 @@ class EpicFreeGamePlugin(Star):
             if not components:
                 text = self._format_games_as_text(games)
                 components.append(Comp.Plain(f"【⚠️ 渲染失败，已切换为文本模式】\n\n{text}"))
+        else:
+            if self.message_content == "图片和文字":
+                components.insert(0, image)
+            else:
+                components.append(image)
         return components
 
     # ==================== 定时任务 ====================
